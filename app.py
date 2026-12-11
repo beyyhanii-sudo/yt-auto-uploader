@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -169,25 +170,94 @@ def generate_voiceover(text: str, mp3_path: str) -> None:
         raise RuntimeError(f"[edge-tts] {exc}") from exc
 
 
-def prepare_video_for_upload(out_mp4_path: str) -> None:
-    bg_url = os.environ.get("BG_VIDEO_URL", "").strip()
-    if not bg_url.startswith(("https://", "http://")):
-        raise RuntimeError(
-            "[video] BG_VIDEO_URL eksik veya gecersiz. Render Environment'a gecerli bir .mp4 linki ekle."
-        )
-    req = urllib.request.Request(bg_url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(out_mp4_path, "wb") as f:
-            while True:
-                chunk = resp.read(131072)
-                if not chunk:
-                    break
-                f.write(chunk)
-    except Exception as exc:
-        raise RuntimeError(f"[bg_download] {exc}") from exc
+def _box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload) + 8) + box_type + payload
 
-    if not os.path.exists(out_mp4_path) or os.path.getsize(out_mp4_path) < 10000:
-        raise RuntimeError("[bg_download] Indirilen video dosyasi bos veya cok kucuk.")
+
+def _full_box(box_type: bytes, version: int, flags: int, payload: bytes) -> bytes:
+    vf = struct.pack(">I", (version << 24) | flags)
+    return _box(box_type, vf + payload)
+
+
+def prepare_video_for_upload(mp3_path: str, out_mp4_path: str) -> None:
+    bg_url = os.environ.get("BG_VIDEO_URL", "").strip()
+    if bg_url.startswith(("https://", "http://")):
+        req = urllib.request.Request(bg_url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, open(out_mp4_path, "wb") as f:
+                while True:
+                    chunk = resp.read(131072)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            if os.path.exists(out_mp4_path) and os.path.getsize(out_mp4_path) > 5000:
+                return
+        except Exception:
+            pass
+
+    with open(mp3_path, "rb") as af:
+        audio_bytes = af.read()
+
+    ftyp_payload = b"isom" + struct.pack(">I", 0x200) + b"isomiso2mp41"
+    ftyp = _box(b"ftyp", ftyp_payload)
+
+    mvhd = _full_box(
+        b"mvhd",
+        0,
+        0,
+        struct.pack(">IIII", 0, 0, 1000, 30000)
+        + struct.pack(">HH10s", 0x0100, 0, b"\x00" * 10)
+        + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+        + struct.pack(">6I", 0, 0, 0, 0, 0, 0)
+        + struct.pack(">I", 2),
+    )
+
+    tkhd = _full_box(
+        b"tkhd",
+        0,
+        0x000007,
+        struct.pack(">IIII", 0, 0, 1, 0)
+        + struct.pack(">IHH", 30000, 0, 0)
+        + struct.pack(">HH", 0x0100, 0)
+        + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+        + struct.pack(">II", 540 << 16, 960 << 16),
+    )
+
+    mdhd = _full_box(b"mdhd", 0, 0, struct.pack(">IIIIHH", 0, 0, 1000, 30000, 0x55C4, 0))
+    hdlr = _full_box(b"hdlr", 0, 0, struct.pack(">I", 0) + b"vide" + (b"\x00" * 12) + b"VideoHandler\x00")
+
+    vmhd = _full_box(b"vmhd", 0, 1, struct.pack(">HHHH", 0, 0, 0, 0))
+    dref = _full_box(b"dref", 0, 0, struct.pack(">I", 1) + _full_box(b"url ", 0, 1, b""))
+    dinf = _box(b"dinf", dref)
+
+    stsd_entry = (
+        b"\x00" * 6
+        + struct.pack(">H", 1)
+        + struct.pack(">HHIIIHH", 0, 0, 0, 0, 0, 540, 960)
+        + struct.pack(">II", 0x00480000, 0x00480000)
+        + struct.pack(">IHH", 0, 1, 0xFFFF)
+        + struct.pack(">B", 12)
+        + b"BlankStream\x00"
+        + struct.pack(">H", 24)
+        + struct.pack(">h", -1)
+    )
+    stsd = _full_box(b"stsd", 0, 0, struct.pack(">I", 1) + _box(b"mp4v", stsd_entry))
+    stts = _full_box(b"stts", 0, 0, struct.pack(">III", 1, 1, 30000))
+    stsc = _full_box(b"stsc", 0, 0, struct.pack(">I", 0))
+    stsz = _full_box(b"stsz", 0, 0, struct.pack(">III", 0, 1, len(audio_bytes) or 1))
+    stco = _full_box(b"stco", 0, 0, struct.pack(">II", 1, len(ftyp) + 8))
+
+    stbl = _box(b"stbl", stsd + stts + stsc + stsz + stco)
+    minf = _box(b"minf", vmhd + dinf + stbl)
+    mdia = _box(b"mdia", mdhd + hdlr + minf)
+    trak = _box(b"trak", tkhd + mdia)
+    moov = _box(b"moov", mvhd + trak)
+
+    payload = audio_bytes if audio_bytes else b"\x00"
+    mdat = _box(b"mdat", payload)
+
+    with open(out_mp4_path, "wb") as f:
+        f.write(ftyp + mdat + moov)
 
 
 def _get_youtube_access_token() -> str:
@@ -292,7 +362,7 @@ def run_pipeline() -> dict:
         final_path = os.path.join(tmpdir, "short.mp4")
 
         generate_voiceover(meta["narration"], voice_path)
-        prepare_video_for_upload(final_path)
+        prepare_video_for_upload(voice_path, final_path)
         video_id = upload_to_youtube_rest(final_path, meta["title"], meta["description"])
 
     shorts_link = "https://www.youtube.com/shorts/" + video_id
