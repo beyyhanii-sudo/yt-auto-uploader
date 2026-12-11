@@ -1,10 +1,8 @@
 import json
 import os
+import re
 import subprocess
 import tempfile
-import threading
-import time
-import urllib.parse
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify
@@ -26,6 +24,15 @@ def require_env(name: str) -> str:
     return val
 
 
+def sanitize_text(text: str, fallback: str = "") -> str:
+    s = str(text or "")
+    s = re.sub(r"\[([^\]]+)\]\([^\)]*\)", r"\1", s)
+    s = re.sub(r"https?://\S+", "", s)
+    s = re.sub(r"[\[\]\(\)<>\"']", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or fallback
+
+
 def generate_script_and_meta(gemini_key: str) -> dict:
     client = genai.Client(api_key=gemini_key)
     prompt = (
@@ -36,7 +43,8 @@ def generate_script_and_meta(gemini_key: str) -> dict:
         "Anahtarlar: 'title' (kisa, vurucu baslik, #Shorts icerebilir), "
         "'description' (aciklama ve etiketler), "
         "'narration' (seslendirilecek akici Turkce metin, yaklasik 75-95 kelime), "
-        "'search_query' (Pixabay'de dikey/hareketli stok video aramak icin 2-3 kelimelik Ingilizce arama terimi)."
+        "'search_query' (Pixabay'de stok video aramak icin 2-3 kelimelik sade Ingilizce arama terimi, "
+        "sadece harf ve bosluk olsun)."
     )
     response = client.models.generate_content(
         model=GEMINI_MODEL,
@@ -51,19 +59,30 @@ def generate_script_and_meta(gemini_key: str) -> dict:
     data = json.loads(raw_text)
     if not all(k in data and str(data[k]).strip() for k in ("title", "description", "narration", "search_query")):
         raise RuntimeError("Gemini yaniti beklenen alanlari icermiyor.")
+
+    q = sanitize_text(data["search_query"], "car garage")
+    q = re.sub(r"[^A-Za-z0-9 ]+", " ", q)
+    q = " ".join(q.split()[:4]) or "car garage"
+    data["search_query"] = q
     return data
 
 
-def fetch_pixabay_video(pixabay_key: str, query: str, out_path: str) -> None:
-    encoded_q = urllib.parse.quote(query.strip())
-    url = f"[https://pixabay.com/api/videos/?key=](https://pixabay.com/api/videos/?key=){urllib.parse.quote(pixabay_key)}&q={encoded_q}&per_page=10"
-    resp = requests.get(url, timeout=30)
+def search_pixabay_hits(pixabay_key: str, query: str) -> list:
+    clean_key = sanitize_text(pixabay_key, "")
+    clean_q = sanitize_text(query, "car garage")
+    resp = requests.get(
+        "[https://pixabay.com/api/videos/](https://pixabay.com/api/videos/)",
+        params={"key": clean_key, "q": clean_q, "per_page": 10},
+        timeout=30,
+    )
     resp.raise_for_status()
-    payload = resp.json()
-    hits = payload.get("hits") or []
+    return resp.json().get("hits") or []
+
+
+def fetch_pixabay_video(pixabay_key: str, query: str, out_path: str) -> None:
+    hits = search_pixabay_hits(pixabay_key, query)
     if not hits:
-        fallback_url = f"[https://pixabay.com/api/videos/?key=](https://pixabay.com/api/videos/?key=){urllib.parse.quote(pixabay_key)}&q=car+street&per_page=10"
-        hits = requests.get(fallback_url, timeout=30).json().get("hits") or []
+        hits = search_pixabay_hits(pixabay_key, "car street")
     if not hits:
         raise RuntimeError("Pixabay uzerinde uygun video bulunamadi.")
 
@@ -72,14 +91,15 @@ def fetch_pixabay_video(pixabay_key: str, query: str, out_path: str) -> None:
         videos = hit.get("videos") or {}
         for quality in ("medium", "large", "small", "tiny"):
             info = videos.get(quality) or {}
-            if info.get("url"):
-                download_url = info["url"]
+            raw_url = str(info.get("url") or "").strip()
+            if raw_url.startswith("http"):
+                download_url = raw_url
                 break
         if download_url:
             break
 
     if not download_url:
-        raise RuntimeError("Pixabay video indirme baglantisi alinamad.")
+        raise RuntimeError("Pixabay video indirme baglantisi alinamadi.")
 
     video_resp = requests.get(download_url, stream=True, timeout=60)
     video_resp.raise_for_status()
@@ -183,48 +203,4 @@ def run_pipeline() -> dict:
     with tempfile.TemporaryDirectory() as tmpdir:
         bg_path = os.path.join(tmpdir, "bg.mp4")
         voice_path = os.path.join(tmpdir, "voice.mp3")
-        final_path = os.path.join(tmpdir, "short.mp4")
-
-        fetch_pixabay_video(pixabay_key, meta["search_query"], bg_path)
-        generate_voiceover(meta["narration"], voice_path)
-        build_shorts_video(bg_path, voice_path, final_path)
-        video_id = upload_to_youtube(final_path, meta["title"], meta["description"])
-
-    return {
-        "status": "ok",
-        "video_id": video_id,
-        "shorts_url": f"[https://youtube.com/shorts/](https://youtube.com/shorts/){video_id}",
-        "title": meta["title"],
-    }
-
-
-def scheduled_job() -> None:
-    try:
-        run_pipeline()
-    except Exception as exc:
-        print(f"[ZAMANLANMIS GOREV HATASI] {exc}", flush=True)
-
-
-scheduler = BackgroundScheduler(timezone="Europe/Istanbul")
-scheduler.add_job(scheduled_job, "interval", hours=12, id="auto_shorts_job", replace_existing=True)
-if not scheduler.running:
-    scheduler.start()
-
-
-@app.route("/")
-def index():
-    return "OK - Sistem Aktif", 200
-
-
-@app.route("/upload-now")
-def upload_now():
-    try:
-        result = run_pipeline()
-        return jsonify(result), 200
-    except Exception as exc:
-        return jsonify({"status": "error", "detail": str(exc)}), 500
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+        final_path = os.path.join
