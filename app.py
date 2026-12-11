@@ -17,7 +17,8 @@ import imageio_ffmpeg
 
 app = Flask(__name__)
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+PRIMARY_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 
 _state_lock = threading.Lock()
 _pipeline_state = {
@@ -81,10 +82,35 @@ def generate_script_and_meta(gemini_key: str) -> dict:
         "sadece harf ve bosluk)."
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-    )
+    models_to_try = [
+        (PRIMARY_GEMINI_MODEL, 3),
+        (FALLBACK_GEMINI_MODEL, 2),
+    ]
+
+    response = None
+    last_err = None
+    for model_name, attempts in models_to_try:
+        for attempt in range(1, attempts + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                err_str = str(exc)
+                is_transient = ("503" in err_str) or ("UNAVAILABLE" in err_str) or ("429" in err_str) or ("RESOURCE_EXHAUSTED" in err_str)
+                if not is_transient or attempt == attempts:
+                    break
+                time.sleep(3 * attempt)
+        if response is not None:
+            break
+
+    if response is None:
+        raise RuntimeError(f"Gemini modeli su an yanit vermiyor: {last_err}")
+
     raw_text = (response.text or "").strip()
     if raw_text.startswith("```"):
         lines = raw_text.splitlines()
