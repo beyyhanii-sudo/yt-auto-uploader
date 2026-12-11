@@ -24,13 +24,27 @@ def require_env(name: str) -> str:
     return val
 
 
-def sanitize_text(text: str, fallback: str = "") -> str:
-    s = str(text or "")
-    s = re.sub(r"\[([^\]]+)\]\([^\)]*\)", r"\1", s)
-    s = re.sub(r"https?://\S+", "", s)
-    s = re.sub(r"[\[\]\(\)<>\"']", "", s)
-    s = re.sub(r"\s+", " ", s).strip()
+def clean_url_or_str(value: str, fallback: str = "") -> str:
+    s = str(value or "").strip()
+    if "](" in s and s.startswith("["):
+        inner = s.split("](", 1)[1]
+        s = inner.rsplit(")", 1)[0]
+    for ch in ("[", "]", "(", ")", "<", ">", '"', "'", " "):
+        s = s.replace(ch, "")
     return s or fallback
+
+
+def clean_query_str(value: str, fallback: str = "car garage") -> str:
+    s = str(value or "").strip()
+    if "](" in s and s.startswith("["):
+        s = s.split("](", 1)[0].lstrip("[")
+    if "http" in s:
+        s = s.split("http", 1)[0]
+    for ch in ("[", "]", "(", ")", "<", ">", '"', "'", "/", "\\", ":", "?"):
+        s = s.replace(ch, " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    words = [w for w in s.split() if w.isalnum()][:4]
+    return " ".join(words) or fallback
 
 
 def generate_script_and_meta(gemini_key: str) -> dict:
@@ -60,16 +74,13 @@ def generate_script_and_meta(gemini_key: str) -> dict:
     if not all(k in data and str(data[k]).strip() for k in ("title", "description", "narration", "search_query")):
         raise RuntimeError("Gemini yaniti beklenen alanlari icermiyor.")
 
-    q = sanitize_text(data["search_query"], "car garage")
-    q = re.sub(r"[^A-Za-z0-9 ]+", " ", q)
-    q = " ".join(q.split()[:4]) or "car garage"
-    data["search_query"] = q
+    data["search_query"] = clean_query_str(data["search_query"], "car garage")
     return data
 
 
 def search_pixabay_hits(pixabay_key: str, query: str) -> list:
-    clean_key = sanitize_text(pixabay_key, "")
-    clean_q = sanitize_text(query, "car garage")
+    clean_key = clean_url_or_str(pixabay_key, "")
+    clean_q = clean_query_str(query, "car garage")
     resp = requests.get(
         "[https://pixabay.com/api/videos/](https://pixabay.com/api/videos/)",
         params={"key": clean_key, "q": clean_q, "per_page": 10},
@@ -91,9 +102,9 @@ def fetch_pixabay_video(pixabay_key: str, query: str, out_path: str) -> None:
         videos = hit.get("videos") or {}
         for quality in ("medium", "large", "small", "tiny"):
             info = videos.get(quality) or {}
-            raw_url = str(info.get("url") or "").strip()
-            if raw_url.startswith("http"):
-                download_url = raw_url
+            candidate = clean_url_or_str(info.get("url") or "", "")
+            if candidate.startswith("http"):
+                download_url = candidate
                 break
         if download_url:
             break
