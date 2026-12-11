@@ -276,8 +276,82 @@ def run_pipeline() -> dict:
         build_shorts_video(bg_path, voice_path, final_path)
         video_id = upload_to_youtube(final_path, meta["title"], meta["description"])
 
+    shorts_link = "https://www.youtube.com/shorts/" + str(video_id)
     return {
         "status": "ok",
         "bg_source": bg_source,
         "video_id": video_id,
-        "shorts_url": f"
+        "shorts_url": shorts_link,
+        "title": meta["title"],
+    }
+
+
+def _execute_guarded_pipeline(trigger: str) -> None:
+    with _state_lock:
+        if _pipeline_state["running"]:
+            return
+        _pipeline_state["running"] = True
+        _pipeline_state["last_status"] = "running"
+        _pipeline_state["last_message"] = f"Calisiyor ({trigger})..."
+        _pipeline_state["updated_at"] = int(time.time())
+
+    try:
+        res = run_pipeline()
+        _set_state(
+            running=False,
+            last_status="ok",
+            last_message="Video olusturuldu ve YouTube'a yuklendi.",
+            last_video_id=res["video_id"],
+            last_shorts_url=res["shorts_url"],
+            last_title=res["title"],
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        print(f"[PIPELINE HATASI - {trigger}] {err_msg}", flush=True)
+        _set_state(
+            running=False,
+            last_status="error",
+            last_message=err_msg,
+        )
+
+
+def scheduled_job() -> None:
+    _execute_guarded_pipeline("scheduler")
+
+
+scheduler = BackgroundScheduler(timezone="Europe/Istanbul")
+scheduler.add_job(scheduled_job, "interval", hours=12, id="auto_shorts_job", replace_existing=True)
+if not scheduler.running:
+    scheduler.start()
+
+
+@app.route("/")
+def index():
+    return "OK - Sistem Aktif", 200
+
+
+@app.route("/status")
+def status():
+    return jsonify(_get_state()), 200
+
+
+@app.route("/upload-now")
+@app.route("/upload-now/")
+@app.route("/upload")
+def upload_now():
+    state = _get_state()
+    if state["running"]:
+        return jsonify({"status": "running", "message": "Islem zaten suruyor.", "state": state}), 202
+
+    worker = threading.Thread(target=_execute_guarded_pipeline, args=("manual",), daemon=True)
+    worker.start()
+    return jsonify({
+        "status": "started",
+        "message": "Video uretim ve yukleme arka planda baslatildi. Durumu /status adresinden kontrol et.",
+        "status_url": "/status",
+    }), 202
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
