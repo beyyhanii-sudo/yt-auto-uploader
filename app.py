@@ -70,14 +70,14 @@ def generate_script_and_meta(gemini_key: str) -> dict:
 
     client = genai.Client(api_key=gemini_key)
     prompt = (
-        "YouTube Shorts icin Turkce, ilk 3 saniyede dikkat ceken, 30-40 saniyelik bir video "
+        "YouTube Shorts icin Turkce, ilk 3 saniyede dikkat ceken, 25-35 saniyelik bir video "
         "senaryosu ve metadata uret. "
         f"{topic_instruction}"
         "Dogal, akici ve merak uyandirici bir dil kullan. "
         "Yalnizca gecerli bir JSON nesnesi dondur (markdown bloklari kullanma). "
         "Anahtarlar: 'title' (kisa, vurucu baslik, #Shorts icerebilir), "
         "'description' (aciklama ve 3-5 ilgili etiket), "
-        "'narration' (seslendirilecek akici Turkce metin, yaklasik 75-95 kelime), "
+        "'narration' (seslendirilecek akici Turkce metin, yaklasik 65-80 kelime), "
         "'search_query' (stok video aramak icin 2-3 kelimelik sade Ingilizce terim, "
         "sadece harf ve bosluk)."
     )
@@ -101,7 +101,12 @@ def generate_script_and_meta(gemini_key: str) -> dict:
             except Exception as exc:
                 last_err = exc
                 err_str = str(exc)
-                is_transient = ("503" in err_str) or ("UNAVAILABLE" in err_str) or ("429" in err_str) or ("RESOURCE_EXHAUSTED" in err_str)
+                is_transient = (
+                    ("503" in err_str)
+                    or ("UNAVAILABLE" in err_str)
+                    or ("429" in err_str)
+                    or ("RESOURCE_EXHAUSTED" in err_str)
+                )
                 if not is_transient or attempt == attempts:
                     break
                 time.sleep(3 * attempt)
@@ -150,28 +155,21 @@ def _download_file(url: str, out_path: str) -> None:
             f.write(chunk)
 
 
-def generate_fallback_bg_video(out_path: str, duration_sec: int = 35) -> None:
+def generate_fallback_bg_video(out_path: str, duration_sec: int = 25) -> None:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    expr = (
-        "r=110+90*sin(2*PI*t/7+X/280):"
-        "g=95+85*sin(2*PI*t/10+Y/280+1.2):"
-        "b=150+90*sin(2*PI*t/5+(X+Y)/360+2.4)"
-    )
     cmd = [
         ffmpeg_exe,
         "-y",
         "-f",
         "lavfi",
         "-i",
-        f"geq={expr}:s=540x960:d={duration_sec}",
-        "-r",
-        "30",
+        f"color=c=#141829:s=540x960:r=24:d={duration_sec}",
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
         "-crf",
-        "26",
+        "28",
         "-pix_fmt",
         "yuv420p",
         out_path,
@@ -185,10 +183,10 @@ def prepare_background_video(query: str, out_path: str) -> str:
         try:
             endpoint = "https://" + "pixabay.com/api/videos/"
             for q in (clean_query(query, "abstract neon motion"), "night city lights"):
-                data = _fetch_json(endpoint, {"key": pixabay_key, "q": q, "per_page": 8})
+                data = _fetch_json(endpoint, {"key": pixabay_key, "q": q, "per_page": 6})
                 for hit in data.get("hits") or []:
                     videos = hit.get("videos") or {}
-                    for quality in ("medium", "small", "large", "tiny"):
+                    for quality in ("small", "tiny", "medium"):
                         info = videos.get(quality) or {}
                         u = str(info.get("url") or "").strip()
                         if u.startswith(("https://", "http://")):
@@ -198,7 +196,7 @@ def prepare_background_video(query: str, out_path: str) -> str:
         except Exception:
             pass
 
-    generate_fallback_bg_video(out_path, duration_sec=35)
+    generate_fallback_bg_video(out_path, duration_sec=25)
     return "ffmpeg_fallback"
 
 
@@ -218,12 +216,14 @@ def generate_voiceover(text: str, mp3_path: str) -> None:
 def build_shorts_video(bg_video_path: str, audio_path: str, out_mp4_path: str) -> None:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     vf_filter = (
-        "scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,fps=30,format=yuv420p"
+        "scale=540:960:force_original_aspect_ratio=increase,"
+        "crop=540:960,fps=24,format=yuv420p"
     )
     cmd = [
         ffmpeg_exe,
         "-y",
+        "-threads",
+        "1",
         "-stream_loop",
         "-1",
         "-i",
@@ -235,13 +235,13 @@ def build_shorts_video(bg_video_path: str, audio_path: str, out_mp4_path: str) -
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
-        "23",
+        "28",
         "-c:a",
         "aac",
         "-b:a",
-        "128k",
+        "96k",
         "-shortest",
         "-movflags",
         "+faststart",
