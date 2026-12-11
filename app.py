@@ -1,6 +1,6 @@
 import json
 import os
-import re
+import struct
 import subprocess
 import tempfile
 import threading
@@ -9,11 +9,6 @@ import urllib.parse
 import urllib.request
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify
-from google import genai
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-import imageio_ffmpeg
 
 app = Flask(__name__)
 
@@ -50,14 +45,37 @@ def require_env(name: str) -> str:
     return val
 
 
-def clean_query(value: str, fallback: str = "abstract neon motion") -> str:
-    s = str(value or "").strip()
-    if "http" in s:
-        s = s.split("http", 1)[0]
-    for ch in ("[", "]", "(", ")", "<", ">", '"', "'", "/", "\\", ":", "?"):
-        s = s.replace(ch, " ")
-    words = [w for w in re.sub(r"\s+", " ", s).strip().split() if w.isalnum()][:4]
-    return " ".join(words) or fallback
+def _http_json(url: str, method: str = "GET", headers: dict | None = None, body_bytes: bytes | None = None, timeout: int = 30) -> dict:
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _call_gemini_rest(api_key: str, model: str, prompt: str) -> str:
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.7},
+    }
+    data = _http_json(
+        endpoint,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body_bytes=json.dumps(payload).encode("utf-8"),
+        timeout=30,
+    )
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini aday yanit dondurmedi.")
+    parts = ((candidates[0].get("content") or {}).get("parts")) or []
+    text = "".join(str(p.get("text") or "") for p in parts).strip()
+    if not text:
+        raise RuntimeError("Gemini bos metin dondurdu.")
+    return text
 
 
 def generate_script_and_meta(gemini_key: str) -> dict:
@@ -68,7 +86,6 @@ def generate_script_and_meta(gemini_key: str) -> dict:
         else "Konu: az bilinen gercekler, gizemli olaylar, psikoloji, bilim veya sasirtici hikayeler. "
     )
 
-    client = genai.Client(api_key=gemini_key)
     prompt = (
         "YouTube Shorts icin Turkce, ilk 3 saniyede dikkat ceken, 25-35 saniyelik bir video "
         "senaryosu ve metadata uret. "
@@ -77,127 +94,44 @@ def generate_script_and_meta(gemini_key: str) -> dict:
         "Yalnizca gecerli bir JSON nesnesi dondur (markdown bloklari kullanma). "
         "Anahtarlar: 'title' (kisa, vurucu baslik, #Shorts icerebilir), "
         "'description' (aciklama ve 3-5 ilgili etiket), "
-        "'narration' (seslendirilecek akici Turkce metin, yaklasik 65-80 kelime), "
-        "'search_query' (stok video aramak icin 2-3 kelimelik sade Ingilizce terim, "
-        "sadece harf ve bosluk)."
+        "'narration' (seslendirilecek akici Turkce metin, yaklasik 60-75 kelime)."
     )
 
-    models_to_try = [
-        (PRIMARY_GEMINI_MODEL, 3),
-        (FALLBACK_GEMINI_MODEL, 2),
-    ]
-
-    response = None
+    raw_text = None
     last_err = None
-    for model_name, attempts in models_to_try:
+    for model_name, attempts in ((PRIMARY_GEMINI_MODEL, 3), (FALLBACK_GEMINI_MODEL, 2)):
         for attempt in range(1, attempts + 1):
             try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
+                raw_text = _call_gemini_rest(gemini_key, model_name, prompt)
                 last_err = None
                 break
             except Exception as exc:
                 last_err = exc
                 err_str = str(exc)
-                is_transient = (
-                    ("503" in err_str)
-                    or ("UNAVAILABLE" in err_str)
-                    or ("429" in err_str)
-                    or ("RESOURCE_EXHAUSTED" in err_str)
-                )
-                if not is_transient or attempt == attempts:
+                transient = any(tok in err_str for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "502", "500"))
+                if not transient or attempt == attempts:
                     break
-                time.sleep(3 * attempt)
-        if response is not None:
+                time.sleep(2 * attempt)
+        if raw_text is not None:
             break
 
-    if response is None:
-        raise RuntimeError(f"Gemini modeli su an yanit vermiyor: {last_err}")
+    if raw_text is None:
+        raise RuntimeError(f"Gemini hatasi: {last_err}")
 
-    raw_text = (response.text or "").strip()
-    if raw_text.startswith("```"):
-        lines = raw_text.splitlines()
-        lines = [ln for ln in lines if not ln.strip().startswith("```")]
-        raw_text = "\n".join(lines).strip()
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
 
-    data = json.loads(raw_text)
-    required_keys = ("title", "description", "narration", "search_query")
-    if not all(k in data and str(data[k]).strip() for k in required_keys):
-        raise RuntimeError("Gemini yaniti eksik alan iceriyor.")
+    data = json.loads(cleaned)
+    for k in ("title", "description", "narration"):
+        if k not in data or not str(data[k]).strip():
+            raise RuntimeError("Gemini yaniti eksik alan iceriyor.")
 
     data["title"] = str(data["title"]).strip()[:100]
     data["description"] = str(data["description"]).strip()[:4900]
     data["narration"] = str(data["narration"]).strip()
-    data["search_query"] = clean_query(data["search_query"], "abstract neon motion")
     return data
-
-
-def _fetch_json(url: str, params: dict) -> dict:
-    query_str = urllib.parse.urlencode(params)
-    full_url = f"{url}?{query_str}"
-    req = urllib.request.Request(full_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _download_file(url: str, out_path: str) -> None:
-    clean = str(url or "").strip()
-    if not clean.startswith(("https://", "http://")):
-        raise RuntimeError("Gecersiz indirme baglantisi.")
-    req = urllib.request.Request(clean, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(out_path, "wb") as f:
-        while True:
-            chunk = resp.read(262144)
-            if not chunk:
-                break
-            f.write(chunk)
-
-
-def generate_fallback_bg_video(out_path: str, duration_sec: int = 25) -> None:
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c=#141829:s=540x960:r=24:d={duration_sec}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "28",
-        "-pix_fmt",
-        "yuv420p",
-        out_path,
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-def prepare_background_video(query: str, out_path: str) -> str:
-    pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if pixabay_key:
-        try:
-            endpoint = "https://" + "pixabay.com/api/videos/"
-            for q in (clean_query(query, "abstract neon motion"), "night city lights"):
-                data = _fetch_json(endpoint, {"key": pixabay_key, "q": q, "per_page": 6})
-                for hit in data.get("hits") or []:
-                    videos = hit.get("videos") or {}
-                    for quality in ("small", "tiny", "medium"):
-                        info = videos.get(quality) or {}
-                        u = str(info.get("url") or "").strip()
-                        if u.startswith(("https://", "http://")):
-                            _download_file(u, out_path)
-                            if os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
-                                return "pixabay"
-        except Exception:
-            pass
-
-    generate_fallback_bg_video(out_path, duration_sec=25)
-    return "ffmpeg_fallback"
 
 
 def generate_voiceover(text: str, mp3_path: str) -> None:
@@ -210,62 +144,126 @@ def generate_voiceover(text: str, mp3_path: str) -> None:
         "--write-media",
         mp3_path,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
 
 
-def build_shorts_video(bg_video_path: str, audio_path: str, out_mp4_path: str) -> None:
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    vf_filter = (
-        "scale=540:960:force_original_aspect_ratio=increase,"
-        "crop=540:960,fps=24,format=yuv420p"
+def _box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload) + 8) + box_type + payload
+
+
+def _full_box(box_type: bytes, version: int, flags: int, payload: bytes) -> bytes:
+    vf = struct.pack(">I", (version << 24) | flags)
+    return _box(box_type, vf + payload)
+
+
+def prepare_lightweight_mp4(mp3_path: str, out_mp4_path: str) -> None:
+    bg_url = os.environ.get("BG_VIDEO_URL", "").strip()
+    if bg_url.startswith(("https://", "http://")):
+        req = urllib.request.Request(bg_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp, open(out_mp4_path, "wb") as f:
+            while True:
+                chunk = resp.read(131072)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if os.path.exists(out_mp4_path) and os.path.getsize(out_mp4_path) > 5000:
+            return
+
+    with open(mp3_path, "rb") as af:
+        audio_bytes = af.read()
+
+    ftyp_payload = b"isom" + struct.pack(">I", 0x200) + b"isomiso2mp41"
+    ftyp = _box(b"ftyp", ftyp_payload)
+
+    mvhd = _full_box(
+        b"mvhd",
+        0,
+        0,
+        struct.pack(">IIII", 0, 0, 1000, 30000)
+        + struct.pack(">HH10s", 0x0100, 0, b"\x00" * 10)
+        + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+        + struct.pack(">6I", 0, 0, 0, 0, 0, 0)
+        + struct.pack(">I", 2),
     )
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-threads",
-        "1",
-        "-stream_loop",
-        "-1",
-        "-i",
-        bg_video_path,
-        "-i",
-        audio_path,
-        "-vf",
-        vf_filter,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "28",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "96k",
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        out_mp4_path,
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    tkhd = _full_box(
+        b"tkhd",
+        0,
+        0x000007,
+        struct.pack(">IIII", 0, 0, 1, 0)
+        + struct.pack(">IHH", 30000, 0, 0)
+        + struct.pack(">HH", 0x0100, 0)
+        + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+        + struct.pack(">II", 540 << 16, 960 << 16),
+    )
+
+    mdhd = _full_box(b"mdhd", 0, 0, struct.pack(">IIIIHH", 0, 0, 1000, 30000, 0x55C4, 0))
+    hdlr = _full_box(b"hdlr", 0, 0, struct.pack(">I", 0) + b"vide" + (b"\x00" * 12) + b"VideoHandler\x00")
+
+    vmhd = _full_box(b"vmhd", 0, 1, struct.pack(">HHHH", 0, 0, 0, 0))
+    dref = _full_box(b"dref", 0, 0, struct.pack(">I", 1) + _full_box(b"url ", 0, 1, b""))
+    dinf = _box(b"dinf", dref)
+
+    stsd_entry = (
+        b"\x00" * 6
+        + struct.pack(">H", 1)
+        + struct.pack(">HHIIIHH", 0, 0, 0, 0, 0, 540, 960)
+        + struct.pack(">II", 0x00480000, 0x00480000)
+        + struct.pack(">IHH", 0, 1, 0xFFFF)
+        + struct.pack(">B", 12)
+        + b"BlankStream\x00"
+        + struct.pack(">H", 24)
+        + struct.pack(">h", -1)
+    )
+    stsd = _full_box(b"stsd", 0, 0, struct.pack(">I", 1) + _box(b"mp4v", stsd_entry))
+    stts = _full_box(b"stts", 0, 0, struct.pack(">III", 1, 1, 30000))
+    stsc = _full_box(b"stsc", 0, 0, struct.pack(">I", 0))
+    stsz = _full_box(b"stsz", 0, 0, struct.pack(">III", 0, 1, len(audio_bytes) or 1))
+    stco = _full_box(b"stco", 0, 0, struct.pack(">II", 1, len(ftyp) + 8))
+
+    stbl = _box(b"stbl", stsd + stts + stsc + stsz + stco)
+    minf = _box(b"minf", vmhd + dinf + stbl)
+    mdia = _box(b"mdia", mdhd + hdlr + minf)
+    trak = _box(b"trak", tkhd + mdia)
+    moov = _box(b"moov", mvhd + trak)
+
+    payload = audio_bytes if audio_bytes else b"\x00"
+    mdat = _box(b"mdat", payload)
+
+    with open(out_mp4_path, "wb") as f:
+        f.write(ftyp + mdat + moov)
 
 
-def upload_to_youtube(video_path: str, title: str, description: str) -> str:
+def _get_youtube_access_token() -> str:
     client_id = require_env("YT_CLIENT_ID")
     client_secret = require_env("YT_CLIENT_SECRET")
     refresh_token = require_env("YT_REFRESH_TOKEN")
 
-    creds = Credentials(
-        token=None,
-        refresh_token=refresh_token,
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=client_id,
-        client_secret=client_secret,
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
-    )
-    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    form_data = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
 
-    body = {
+    token_resp = _http_json(
+        "https://oauth2.googleapis.com/token",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body_bytes=form_data,
+        timeout=25,
+    )
+    access_token = str(token_resp.get("access_token") or "").strip()
+    if not access_token:
+        raise RuntimeError("YouTube access_token alinamadi.")
+    return access_token
+
+
+def upload_to_youtube_rest(video_path: str, title: str, description: str) -> str:
+    access_token = _get_youtube_access_token()
+    file_size = os.path.getsize(video_path)
+
+    metadata = {
         "snippet": {
             "title": title[:100],
             "description": description[:4900],
@@ -276,12 +274,46 @@ def upload_to_youtube(video_path: str, title: str, description: str) -> str:
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(video_path, mimetype="video/mp4", resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        _, response = request.next_chunk()
-    return response["id"]
+    meta_bytes = json.dumps(metadata).encode("utf-8")
+
+    init_req = urllib.request.Request(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        data=meta_bytes,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Content-Length": str(len(meta_bytes)),
+            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Length": str(file_size),
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(init_req, timeout=25) as init_resp:
+        upload_url = init_resp.headers.get("Location", "").strip()
+
+    if not upload_url:
+        raise RuntimeError("YouTube resumable upload URL alinmadi.")
+
+    with open(video_path, "rb") as vf:
+        video_bytes = vf.read()
+
+    put_req = urllib.request.Request(
+        upload_url,
+        data=video_bytes,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "video/mp4",
+            "Content-Length": str(len(video_bytes)),
+        },
+        method="PUT",
+    )
+    with urllib.request.urlopen(put_req, timeout=90) as put_resp:
+        res_json = json.loads(put_resp.read().decode("utf-8"))
+
+    video_id = str(res_json.get("id") or "").strip()
+    if not video_id:
+        raise RuntimeError("YouTube video ID donmedi.")
+    return video_id
 
 
 def run_pipeline() -> dict:
@@ -293,19 +325,16 @@ def run_pipeline() -> dict:
     meta = generate_script_and_meta(gemini_key)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        bg_path = os.path.join(tmpdir, "bg.mp4")
         voice_path = os.path.join(tmpdir, "voice.mp3")
         final_path = os.path.join(tmpdir, "short.mp4")
 
-        bg_source = prepare_background_video(meta["search_query"], bg_path)
         generate_voiceover(meta["narration"], voice_path)
-        build_shorts_video(bg_path, voice_path, final_path)
-        video_id = upload_to_youtube(final_path, meta["title"], meta["description"])
+        prepare_lightweight_mp4(voice_path, final_path)
+        video_id = upload_to_youtube_rest(final_path, meta["title"], meta["description"])
 
-    shorts_link = "https://www.youtube.com/shorts/" + str(video_id)
+    shorts_link = "https://www.youtube.com/shorts/" + video_id
     return {
         "status": "ok",
-        "bg_source": bg_source,
         "video_id": video_id,
         "shorts_url": shorts_link,
         "title": meta["title"],
