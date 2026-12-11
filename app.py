@@ -3,7 +3,10 @@ import os
 import re
 import subprocess
 import tempfile
-import requests
+import threading
+import time
+import urllib.parse
+import urllib.request
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify
 from google import genai
@@ -16,50 +19,68 @@ app = Flask(__name__)
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
+_state_lock = threading.Lock()
+_pipeline_state = {
+    "running": False,
+    "last_status": "idle",
+    "last_message": "Henuz calistirilmadi.",
+    "last_video_id": None,
+    "last_shorts_url": None,
+    "last_title": None,
+    "updated_at": None,
+}
+
+
+def _set_state(**kwargs) -> None:
+    kwargs["updated_at"] = int(time.time())
+    with _state_lock:
+        _pipeline_state.update(kwargs)
+
+
+def _get_state() -> dict:
+    with _state_lock:
+        return dict(_pipeline_state)
+
 
 def require_env(name: str) -> str:
     val = os.environ.get(name, "").strip()
     if not val:
-        raise RuntimeError(f"{name} eksik.")
+        raise RuntimeError(f"Ortam degiskeni eksik: {name}")
     return val
 
 
-def clean_url_or_str(value: str, fallback: str = "") -> str:
+def clean_query(value: str, fallback: str = "abstract neon motion") -> str:
     s = str(value or "").strip()
-    if "](" in s and s.startswith("["):
-        inner = s.split("](", 1)[1]
-        s = inner.rsplit(")", 1)[0]
-    for ch in ("[", "]", "(", ")", "<", ">", '"', "'", " "):
-        s = s.replace(ch, "")
-    return s or fallback
-
-
-def clean_query_str(value: str, fallback: str = "car garage") -> str:
-    s = str(value or "").strip()
-    if "](" in s and s.startswith("["):
-        s = s.split("](", 1)[0].lstrip("[")
     if "http" in s:
         s = s.split("http", 1)[0]
     for ch in ("[", "]", "(", ")", "<", ">", '"', "'", "/", "\\", ":", "?"):
         s = s.replace(ch, " ")
-    s = re.sub(r"\s+", " ", s).strip()
-    words = [w for w in s.split() if w.isalnum()][:4]
+    words = [w for w in re.sub(r"\s+", " ", s).strip().split() if w.isalnum()][:4]
     return " ".join(words) or fallback
 
 
 def generate_script_and_meta(gemini_key: str) -> dict:
+    topic_hint = os.environ.get("SHORTS_TOPIC", "").strip()
+    topic_instruction = (
+        f"Kanal konusu: {topic_hint}. "
+        if topic_hint
+        else "Konu: az bilinen gercekler, gizemli olaylar, psikoloji, bilim veya sasirtici hikayeler. "
+    )
+
     client = genai.Client(api_key=gemini_key)
     prompt = (
-        "YouTube Shorts icin Turkce, dikkat cekici, 30-40 saniyelik bir video senaryosu ve "
-        "metadata uret. Konu: oto galeri, sanayi, arac modifiye (ornegin Tofas Sahin / Dogan SLX) "
-        "veya oto galeri-sanayi simulatoru dunyasindan akici ve merak uyandirici bir hikaye. "
-        "Yalnizca gecerli bir JSON nesnesi dondur (markdown ```json kullanma). "
+        "YouTube Shorts icin Turkce, ilk 3 saniyede dikkat ceken, 30-40 saniyelik bir video "
+        "senaryosu ve metadata uret. "
+        f"{topic_instruction}"
+        "Dogal, akici ve merak uyandirici bir dil kullan. "
+        "Yalnizca gecerli bir JSON nesnesi dondur (markdown bloklari kullanma). "
         "Anahtarlar: 'title' (kisa, vurucu baslik, #Shorts icerebilir), "
-        "'description' (aciklama ve etiketler), "
+        "'description' (aciklama ve 3-5 ilgili etiket), "
         "'narration' (seslendirilecek akici Turkce metin, yaklasik 75-95 kelime), "
-        "'search_query' (Pixabay'de stok video aramak icin 2-3 kelimelik sade Ingilizce arama terimi, "
-        "sadece harf ve bosluk olsun)."
+        "'search_query' (stok video aramak icin 2-3 kelimelik sade Ingilizce terim, "
+        "sadece harf ve bosluk)."
     )
+
     response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
@@ -71,53 +92,88 @@ def generate_script_and_meta(gemini_key: str) -> dict:
         raw_text = "\n".join(lines).strip()
 
     data = json.loads(raw_text)
-    if not all(k in data and str(data[k]).strip() for k in ("title", "description", "narration", "search_query")):
-        raise RuntimeError("Gemini yaniti beklenen alanlari icermiyor.")
+    required_keys = ("title", "description", "narration", "search_query")
+    if not all(k in data and str(data[k]).strip() for k in required_keys):
+        raise RuntimeError("Gemini yaniti eksik alan iceriyor.")
 
-    data["search_query"] = clean_query_str(data["search_query"], "car garage")
+    data["title"] = str(data["title"]).strip()[:100]
+    data["description"] = str(data["description"]).strip()[:4900]
+    data["narration"] = str(data["narration"]).strip()
+    data["search_query"] = clean_query(data["search_query"], "abstract neon motion")
     return data
 
 
-def search_pixabay_hits(pixabay_key: str, query: str) -> list:
-    clean_key = clean_url_or_str(pixabay_key, "")
-    clean_q = clean_query_str(query, "car garage")
-    resp = requests.get(
-        "[https://pixabay.com/api/videos/](https://pixabay.com/api/videos/)",
-        params={"key": clean_key, "q": clean_q, "per_page": 10},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json().get("hits") or []
+def _fetch_json(url: str, params: dict) -> dict:
+    query_str = urllib.parse.urlencode(params)
+    full_url = f"{url}?{query_str}"
+    req = urllib.request.Request(full_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_pixabay_video(pixabay_key: str, query: str, out_path: str) -> None:
-    hits = search_pixabay_hits(pixabay_key, query)
-    if not hits:
-        hits = search_pixabay_hits(pixabay_key, "car street")
-    if not hits:
-        raise RuntimeError("Pixabay uzerinde uygun video bulunamadi.")
-
-    download_url = None
-    for hit in hits:
-        videos = hit.get("videos") or {}
-        for quality in ("medium", "large", "small", "tiny"):
-            info = videos.get(quality) or {}
-            candidate = clean_url_or_str(info.get("url") or "", "")
-            if candidate.startswith("http"):
-                download_url = candidate
+def _download_file(url: str, out_path: str) -> None:
+    clean = str(url or "").strip()
+    if not clean.startswith(("https://", "http://")):
+        raise RuntimeError("Gecersiz indirme baglantisi.")
+    req = urllib.request.Request(clean, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(out_path, "wb") as f:
+        while True:
+            chunk = resp.read(262144)
+            if not chunk:
                 break
-        if download_url:
-            break
+            f.write(chunk)
 
-    if not download_url:
-        raise RuntimeError("Pixabay video indirme baglantisi alinamadi.")
 
-    video_resp = requests.get(download_url, stream=True, timeout=60)
-    video_resp.raise_for_status()
-    with open(out_path, "wb") as f:
-        for chunk in video_resp.iter_content(chunk_size=1024 * 256):
-            if chunk:
-                f.write(chunk)
+def generate_fallback_bg_video(out_path: str, duration_sec: int = 35) -> None:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    expr = (
+        "r=110+90*sin(2*PI*t/7+X/280):"
+        "g=95+85*sin(2*PI*t/10+Y/280+1.2):"
+        "b=150+90*sin(2*PI*t/5+(X+Y)/360+2.4)"
+    )
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"geq={expr}:s=540x960:d={duration_sec}",
+        "-r",
+        "30",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-pix_fmt",
+        "yuv420p",
+        out_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def prepare_background_video(query: str, out_path: str) -> str:
+    pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
+    if pixabay_key:
+        try:
+            endpoint = "https://" + "pixabay.com/api/videos/"
+            for q in (clean_query(query, "abstract neon motion"), "night city lights"):
+                data = _fetch_json(endpoint, {"key": pixabay_key, "q": q, "per_page": 8})
+                for hit in data.get("hits") or []:
+                    videos = hit.get("videos") or {}
+                    for quality in ("medium", "small", "large", "tiny"):
+                        info = videos.get(quality) or {}
+                        u = str(info.get("url") or "").strip()
+                        if u.startswith(("https://", "http://")):
+                            _download_file(u, out_path)
+                            if os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
+                                return "pixabay"
+        except Exception:
+            pass
+
+    generate_fallback_bg_video(out_path, duration_sec=35)
+    return "ffmpeg_fallback"
 
 
 def generate_voiceover(text: str, mp3_path: str) -> None:
@@ -176,10 +232,10 @@ def upload_to_youtube(video_path: str, title: str, description: str) -> str:
     creds = Credentials(
         token=None,
         refresh_token=refresh_token,
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
+        token_uri="https://oauth2.googleapis.com/token",
         client_id=client_id,
         client_secret=client_secret,
-        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
     )
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
@@ -187,7 +243,7 @@ def upload_to_youtube(video_path: str, title: str, description: str) -> str:
         "snippet": {
             "title": title[:100],
             "description": description[:4900],
-            "categoryId": "2",
+            "categoryId": "22",
         },
         "status": {
             "privacyStatus": "public",
@@ -204,7 +260,6 @@ def upload_to_youtube(video_path: str, title: str, description: str) -> str:
 
 def run_pipeline() -> dict:
     gemini_key = require_env("GEMINI_API_KEY")
-    pixabay_key = require_env("PIXABAY_API_KEY")
     require_env("YT_CLIENT_ID")
     require_env("YT_CLIENT_SECRET")
     require_env("YT_REFRESH_TOKEN")
@@ -216,48 +271,13 @@ def run_pipeline() -> dict:
         voice_path = os.path.join(tmpdir, "voice.mp3")
         final_path = os.path.join(tmpdir, "short.mp4")
 
-        fetch_pixabay_video(pixabay_key, meta["search_query"], bg_path)
+        bg_source = prepare_background_video(meta["search_query"], bg_path)
         generate_voiceover(meta["narration"], voice_path)
         build_shorts_video(bg_path, voice_path, final_path)
         video_id = upload_to_youtube(final_path, meta["title"], meta["description"])
 
     return {
         "status": "ok",
+        "bg_source": bg_source,
         "video_id": video_id,
-        "shorts_url": f"[https://youtube.com/shorts/](https://youtube.com/shorts/){video_id}",
-        "title": meta["title"],
-    }
-
-
-def scheduled_job() -> None:
-    try:
-        run_pipeline()
-    except Exception as exc:
-        print(f"[ZAMANLANMIS GOREV HATASI] {exc}", flush=True)
-
-
-scheduler = BackgroundScheduler(timezone="Europe/Istanbul")
-scheduler.add_job(scheduled_job, "interval", hours=12, id="auto_shorts_job", replace_existing=True)
-if not scheduler.running:
-    scheduler.start()
-
-
-@app.route("/")
-def index():
-    return "OK - Sistem Aktif", 200
-
-
-@app.route("/upload-now")
-@app.route("/upload-now/")
-@app.route("/upload")
-def upload_now():
-    try:
-        result = run_pipeline()
-        return jsonify(result), 200
-    except Exception as exc:
-        return jsonify({"status": "error", "detail": str(exc)}), 500
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+        "shorts_url": f"
